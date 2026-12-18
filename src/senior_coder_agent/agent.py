@@ -1,10 +1,13 @@
 from importlib import resources
+from pathlib import Path
 
 from mistralai import agents
 
 AGENT_NAME = "senior-coder-agent"
 REPOSITORY = "maymeow/senior-coder-agent"
 MODEL = "mistral-large-4"
+SKILLS_DIR = Path(__file__).with_name("skills")
+SKILL_NAMES = ("code-review", "test-strategy", "systematic-debugging")
 
 READ_DENYLIST = (
     "*.env*",
@@ -159,6 +162,10 @@ def create_permission_policy() -> agents.PermissionPolicy:
         default="deny",
         rules=(
             agents.PermissionRule(
+                tools=("skill.read",),
+                decision="allow",
+            ),
+            agents.PermissionRule(
                 tools=("file_system.read_file",),
                 decision="allow",
                 denylist=READ_DENYLIST,
@@ -184,6 +191,13 @@ def load_instructions() -> str:
         resources.files("senior_coder_agent")
         .joinpath("instructions.md")
         .read_text(encoding="utf-8")
+    )
+
+
+def load_skills() -> tuple[agents.LocalSkillBundle, ...]:
+    return tuple(
+        agents.LocalSkillBundle.from_directory(SKILLS_DIR / name)
+        for name in SKILL_NAMES
     )
 
 
@@ -227,10 +241,16 @@ def build_agent(environment: agents.Sandbox | None = None) -> agents.Agent:
         temperature=0.1,
         max_iterations=60,
         environment=environment if environment is not None else create_sandbox(),
-        builtins=agents.Builtins.none(),
+        builtins=agents.Builtins(
+            skills=True,
+            subagents=False,
+            programmatic_tool_calling=False,
+            background_processes=False,
+        ),
         permission_mode="auto",
         permission_policy=create_permission_policy(),
         connectors=(),
+        skills=load_skills(),
         subagents=(),
     )
 

@@ -22,9 +22,9 @@ def test_agent_identity_and_limits() -> None:
     assert agent.subagents == []
 
 
-def test_builtins_are_minimal() -> None:
+def test_builtins_enable_only_skills() -> None:
     builtins = agent.builtins
-    assert builtins.skills is False
+    assert builtins.skills is True
     assert builtins.subagents is False
     assert builtins.programmatic_tool_calling is False
     assert builtins.background_processes is False
