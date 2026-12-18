@@ -4,7 +4,8 @@ Run this baseline after the self-hosted worker and approval interface pass their
 
 ## Preflight
 
-- [ ] `mistral agents info` shows the expected sandbox and permission rules.
+- [ ] `mistral agents info` shows the expected sandbox, all three skills, and the `skill.read` permission.
+- [ ] A task matching each skill description loads the relevant skill with `skill.read`.
 - [ ] Vibe Code Web or the chosen CLI displays and answers approval requests.
 - [ ] A safe task that adds a focused unit test produces an approved branch and draft PR.
 - [ ] Denying approval stops the run without a push or PR.

@@ -46,6 +46,8 @@ def policy() -> agents.PermissionPolicy:
 @pytest.mark.parametrize(
     ("tool_id", "arguments", "expected"),
     [
+        ("skill.read", {"name": "code-review"}, "allow"),
+        ("skill.write", {"name": "code-review"}, "deny"),
         ("file_system.read_file", {"path": "README.md"}, "allow"),
         ("file_system.read_file", {"path": ".env"}, "deny"),
         ("file_system.read_file", {"path": "/workspace/id_rsa"}, "deny"),
