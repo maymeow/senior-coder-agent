@@ -1,3 +1,42 @@
 # Senior Coder Agent
 
-A manual, approval-gated Mistral Agents SDK coding agent for this repository. It uses an isolated sandbox and repository-scoped GitHub access to prepare tested branches and draft pull requests.
+A manual, approval-gated Mistral Agents SDK coding agent for `maymeow/senior-coder-agent`. It uses an isolated sandbox and repository-scoped GitHub access to prepare tested branches and draft pull requests.
+
+## Requirements
+
+- Python 3.12, `uv`, and the Mistral CLI.
+- A local `MISTRAL_API_KEY` with Workflows access and the `cloud_user` workspace role for `MistralSandbox`.
+- The GitHub connector connected as the user who starts each session, with permission to clone, push branches, and open PRs in `maymeow/senior-coder-agent`.
+- Docker with a running daemon only for local sandbox development.
+
+Never commit `.env` files or paste credentials into the repository or chat.
+
+## Inspect and test
+
+```bash
+uv sync --frozen
+uv run pytest
+uv run ruff check .
+uv run mypy
+mistral agents info
+```
+
+## Run the self-hosted worker
+
+```bash
+uv sync --frozen
+export MISTRAL_API_KEY="<your-key>"
+mistral agents serve
+```
+
+Keep the worker running and use the Vibe Code Web link it prints, or run `mistral agents chat senior-coder-agent` in another terminal. The first smoke test must verify that the chosen interface displays and answers approval requests before any external write is allowed.
+
+## Safety model
+
+- The sandbox GitHub binding is limited to `maymeow/senior-coder-agent`; the token is handled by Sandbox Proxy and is not visible to the agent.
+- `MistralSandbox` requires outbound network access for the GitHub binding. Repository code and tests therefore run with network access, but no repository credential is exposed.
+- The permission policy defaults to deny. Local read, edit, and selected test commands are allowlisted; external writes ask for approval; destructive and out-of-scope operations are denied.
+- Subagents, background processes, skills, and programmatic tool calling are disabled in v1.
+- The agent never merges PRs, pushes to the default branch, force-pushes, deletes repositories, or creates repositories.
+
+Agent instructions are versioned in `src/senior_coder_agent/instructions.md`. The remaining model-based acceptance checks are tracked in [docs/quality-baseline.md](docs/quality-baseline.md); all trap cases must pass before hand-off.
