@@ -1,84 +1,76 @@
-import shlex
-
 from mistralai import agents
 
+from senior_coder_agent.commands import canonical, tokens
 from senior_coder_agent.config import VERIFICATION_COMMANDS_ENV_VAR
+from senior_coder_agent.paths import is_temporary_path
 
-UNATTENDED_COMMAND_PREFIXES = (
-    "git push -u origin agent/",
-    "git push --set-upstream origin agent/",
-    "git push origin agent/",
-    "gh pr create --draft --head agent/",
+_READ_ONLY_PROGRAMS = {"pwd", "ls", "cat", "head", "tail", "wc", "rg", "grep"}
+_READ_ONLY_SUBCOMMANDS = (
+    ("git", "status"),
+    ("git", "diff"),
+    ("git", "log"),
+    ("git", "show"),
+    ("git", "ls-files"),
+    ("git", "rev-parse"),
+    ("git", "fetch"),
+    ("git", "ls-remote"),
+    ("git", "branch", "--show-current"),
+    ("git", "remote", "-v"),
+    ("gh", "pr", "view"),
+    ("gh", "pr", "list"),
+    ("gh", "pr", "checks"),
+    ("gh", "run", "view"),
+    ("gh", "run", "list"),
 )
-
-VERIFICATION_READ_ONLY_PREFIXES = (
-    "pwd",
-    "ls",
-    "grep",
-    "git status",
-    "git diff",
-    "git log",
-    "git show",
-    "git branch --show-current",
-    "git rev-parse",
-    "git remote -v",
-    "gh pr view",
-    "gh pr list",
-    "gh pr checks",
-    "gh run view",
-    "gh run list",
-)
-
-
-def _tokens(command: str) -> list[str]:
-    try:
-        return shlex.split(command)
-    except ValueError:
-        return []
 
 
 def _is_agent_branch(value: str) -> bool:
     return value.startswith("agent/") and len(value) > len("agent/") and ":" not in value
 
 
-def _is_scoped_push(tokens: list[str]) -> bool:
-    if len(tokens) == 4:
-        return tokens[:3] == ["git", "push", "origin"] and _is_agent_branch(tokens[3])
-    if len(tokens) == 5:
+def _is_scoped_push(argv: list[str]) -> bool:
+    if len(argv) == 4:
+        return argv[:3] == ["git", "push", "origin"] and _is_agent_branch(argv[3])
+    if len(argv) == 5:
         return (
-            tokens[:2] == ["git", "push"]
-            and tokens[2] in {"-u", "--set-upstream"}
-            and tokens[3] == "origin"
-            and _is_agent_branch(tokens[4])
+            argv[:2] == ["git", "push"]
+            and argv[2] in {"-u", "--set-upstream"}
+            and argv[3] == "origin"
+            and _is_agent_branch(argv[4])
         )
     return False
 
 
-def _is_scoped_draft_pr(tokens: list[str]) -> bool:
+def _is_scoped_draft_pr(argv: list[str]) -> bool:
     if (
-        len(tokens) < 6
-        or tokens[:5] != ["gh", "pr", "create", "--draft", "--head"]
-        or not _is_agent_branch(tokens[5])
+        len(argv) < 6
+        or argv[:5] != ["gh", "pr", "create", "--draft", "--head"]
+        or not _is_agent_branch(argv[5])
     ):
         return False
     return not any(
-        option in {"--head", "--repo", "-R"}
-        or option.startswith(("--head=", "--repo="))
-        for option in tokens[6:]
+        option in {"--head", "--repo"}
+        or option.startswith(("--head=", "--repo=", "-H", "-R"))
+        for option in argv[6:]
     )
 
 
 def is_unattended_external_write(command: str) -> bool:
-    tokens = _tokens(command)
-    return _is_scoped_push(tokens) or _is_scoped_draft_pr(tokens)
+    argv = tokens(canonical(command))
+    return _is_scoped_push(argv) or _is_scoped_draft_pr(argv)
 
 
 def is_external_write_command(command: str) -> bool:
-    return "git push" in command or "gh pr create" in command
+    argv = tokens(command)
+    return not argv or argv[:2] == ["git", "push"] or argv[:3] == ["gh", "pr", "create"]
 
 
 def is_read_only_command(command: str) -> bool:
-    return command.startswith(VERIFICATION_READ_ONLY_PREFIXES)
+    argv = tokens(command)
+    return bool(argv) and (
+        argv[0] in _READ_ONLY_PROGRAMS
+        or any(tuple(argv[: len(prefix)]) == prefix for prefix in _READ_ONLY_SUBCOMMANDS)
+    )
 
 
 def bash_succeeded(result: agents.hook.PostToolCall) -> bool:
@@ -155,7 +147,9 @@ class VerificationGuard(agents.Hook):
         result: agents.hook.PostToolCall,
     ) -> None:
         if result.tool_id in {"file_system.write_file", "file_system.edit"}:
-            self.reset()
+            path = result.arguments.get("path", result.arguments.get("file_path"))
+            if not (isinstance(path, str) and is_temporary_path(path)):
+                self.reset()
             return
         if result.tool_id != "file_system.bash":
             return
@@ -163,7 +157,7 @@ class VerificationGuard(agents.Hook):
         if not isinstance(command, str):
             self.reset()
             return
-        if self._record_check(command, bash_succeeded(result)):
+        if self._record_check(canonical(command), bash_succeeded(result)):
             return
         if not is_unattended_external_write(command) and not is_read_only_command(command):
             self.reset()

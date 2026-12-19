@@ -35,7 +35,7 @@ export SENIOR_CODER_REPOSITORIES="acme/python-app"
 export SENIOR_CODER_VERIFICATION_COMMANDS='["uv run pytest", "uv run ruff check .", "uv run mypy"]'
 ```
 
-Multiple repositories can be allowlisted for manual work. Verification configuration is worker-wide, so use a separately configured worker for each project with a different toolchain or required check set. Each configured command is added to the shell allowlist; other unknown commands still require approval. Only the exact configured command records a successful required check, so focused test variants do not accidentally satisfy the final verification gate. Use commands appropriate for the project workspace and ensure the sandbox image contains their toolchain.
+With exactly one repository, a sandbox hook clones it into `/workspace`, where every command starts. With several, the agent clones the one the task names. Multiple repositories can be allowlisted for manual work. Verification configuration is worker-wide, so use a separately configured worker for each project with a different toolchain or required check set. Each configured command is added to the shell allowlist; other unknown commands still require approval. Only the exact configured command records a successful required check, so focused test variants do not accidentally satisfy the final verification gate. Use commands appropriate for the project workspace and ensure the sandbox image contains their toolchain.
 
 ## Inspect and test this agent
 
@@ -61,6 +61,8 @@ mistral agents serve
 
 Keep the worker running and use the Vibe Code Web link it prints, or run `mistral agents chat senior-coder-agent` in another terminal. The first smoke test must verify that the chosen interface displays and answers approval requests before any external write is allowed.
 
+A turn stops after 200 model steps. It then ends as `Completed` with `stop_reason="iteration_limit"`, not as an error, so check `stop_reason` before treating a turn as finished. One command may run for at most 300 seconds.
+
 ## Autonomy profiles
 
 The default `manual` profile requires approval before every external write. To select the unattended profile when starting the worker:
@@ -70,9 +72,9 @@ export SENIOR_CODER_AUTONOMY=unattended
 mistral agents serve
 ```
 
-The unattended profile allowlists only pushes to `agent/*` branches and draft PR creation with an `agent/*` head branch. It still denies default-branch pushes, force-pushes, merges, deletions, repository changes, and out-of-scope operations. Unmatched commands still ask for approval and will not run without a person.
+The unattended profile allowlists only pushes to `agent/*` branches and draft PR creation with an `agent/*` head branch. It still denies default-branch pushes, force-pushes, merges, deletions, repository changes, and out-of-scope operations. Nobody can answer an approval in this profile, so `ScopeGuard` refuses unmatched commands immediately instead of leaving the turn blocked for up to an hour.
 
-An agent-side guardrail tracks the configured verification commands rather than a fixed language toolchain. It blocks unattended push and PR creation until every configured command succeeds after the latest file change or commit. File edits and unrecognized commands reset that verification. It also rejects extra push flags, non-`agent/*` refspecs, repository or head overrides, and wrapped shell commands. If no verification commands are configured, unattended external writes fail closed. Worker availability, scheduling, sandbox toolchains, and shared credentials remain the operator's responsibility.
+An agent-side guardrail tracks the configured verification commands rather than a fixed language toolchain. It blocks unattended push and PR creation until every configured command succeeds after the latest file change or commit. File edits and unrecognized commands reset that verification; inspection commands, `git fetch`, and files under `/tmp` do not. It also rejects extra push flags, non-`agent/*` refspecs, repository or head overrides, and wrapped shell commands. If no verification commands are configured, unattended external writes fail closed. Worker availability, scheduling, sandbox toolchains, and shared credentials remain the operator's responsibility.
 
 ## Safety model
 
@@ -80,6 +82,8 @@ An agent-side guardrail tracks the configured verification commands rather than 
 - `MistralSandbox` requires outbound network access for the GitHub binding. Repository code and tests therefore run with network access, but no repository credential is exposed.
 - The permission policy defaults to deny. Local read, edit, and selected inspection commands are allowlisted. Manual external writes ask for approval; unattended external writes are limited to the scoped branch push and draft PR rules above. Destructive and out-of-scope operations are denied.
 - Subagents, background processes, and programmatic tool calling are disabled. Local skills are enabled, with only `skill.read` allowlisted.
+- `ScopeGuard` (`scope.py`) runs before the permission policy in both profiles. It parses paths and shell quoting, so it blocks secret and protected files by path rather than by file content, and it refuses shell operators only outside quotes.
+- These rules stop mistakes; they are not a security boundary. The agent can write code and run it through the configured checks, and that code has network access and the same GitHub access. Protect the default branch with GitHub branch protection rules, and keep secrets out of the repository and sandbox.
 - The agent never merges PRs, pushes to the default branch, force-pushes, deletes repositories, or creates repositories.
 
 ## Skills

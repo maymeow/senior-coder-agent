@@ -1,7 +1,11 @@
+from typing import cast
+
+import pytest
 from mistralai import agents
 
 from senior_coder_agent.agent import (
     AGENT_NAME,
+    MAX_ITERATIONS,
     MODEL,
     agent,
     build_agent,
@@ -9,6 +13,7 @@ from senior_coder_agent.agent import (
     create_sandbox,
     load_instructions,
 )
+from senior_coder_agent.workspace import CloneRepository
 
 TEST_REPOSITORY = "acme/polyglot-app"
 TEST_CHECKS = ("vendor/bin/phpunit", "vendor/bin/phpstan analyse")
@@ -19,7 +24,7 @@ def test_agent_identity_and_limits() -> None:
     assert agent.model == MODEL
     assert agent.reasoning_effort == "high"
     assert agent.temperature == 0.1
-    assert agent.max_iterations == 60
+    assert agent.max_iterations == MAX_ITERATIONS
     assert agent.permission_mode == "auto"
     assert agent.subagents == []
 
@@ -61,7 +66,7 @@ def test_production_sandbox_disables_github_without_configuration() -> None:
 
 def test_sandbox_sets_dedicated_git_identity() -> None:
     sandbox = create_sandbox(repositories=(TEST_REPOSITORY,))
-    assert len(sandbox.hooks) == 1
+    assert len(sandbox.hooks) == 2
     state = sandbox.hooks[0].to_unified_state()
     assert state["kwargs"] == {
         "name": "Senior Coder Agent",
@@ -104,3 +109,44 @@ def test_agent_uses_polyglot_project_configuration() -> None:
     assert TEST_REPOSITORY in instructions
     assert all(command in instructions for command in TEST_CHECKS)
     assert "uv run" not in instructions
+
+
+class FakeSandbox:
+    def __init__(self, exit_code: int) -> None:
+        self.exit_code = exit_code
+        self.commands: list[str] = []
+        self.sandbox = self
+
+    async def execute(
+        self, command: str, *, timeout_seconds: int | None = None
+    ) -> agents.SandboxExecutionResult:
+        self.commands.append(command)
+        return agents.SandboxExecutionResult(
+            exit_code=self.exit_code, stdout="", stderr="not found"
+        )
+
+
+@pytest.mark.asyncio
+async def test_single_repository_is_cloned_into_the_workspace_root() -> None:
+    hook = create_sandbox(repositories=(TEST_REPOSITORY,)).hooks[1]
+    assert isinstance(hook, CloneRepository)
+    assert hook.to_unified_state()["kwargs"] == {"repository": TEST_REPOSITORY}
+    fake = FakeSandbox(exit_code=0)
+
+    await hook.on_create(cast(agents.SandboxCallbackContext, fake))
+
+    assert fake.commands[0].endswith(f"git clone https://github.com/{TEST_REPOSITORY} .")
+
+
+@pytest.mark.asyncio
+async def test_failed_clone_fails_the_session() -> None:
+    hook = CloneRepository(repository=TEST_REPOSITORY)
+    with pytest.raises(RuntimeError, match="not found"):
+        await hook.on_create(cast(agents.SandboxCallbackContext, FakeSandbox(exit_code=128)))
+
+
+def test_multiple_repositories_are_cloned_by_the_agent() -> None:
+    repositories = (TEST_REPOSITORY, "acme/other")
+    assert len(create_sandbox(repositories=repositories).hooks) == 1
+    assert "clone the one repository of this task" in load_instructions(repositories=repositories)
+    assert "is cloned into `/workspace`" in load_instructions(repositories=(TEST_REPOSITORY,))

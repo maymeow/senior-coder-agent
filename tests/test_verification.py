@@ -5,7 +5,9 @@ from mistralai import agents
 
 from senior_coder_agent.agent import build_agent, create_local_sandbox
 from senior_coder_agent.config import VERIFICATION_COMMANDS_ENV_VAR
+from senior_coder_agent.scope import ScopeGuard
 from senior_coder_agent.verification import VerificationGuard
+from tests.engine import bash, outcomes, write
 
 CTX = cast(agents.HookCallbackContext, None)
 TEST_REPOSITORY = "acme/php-app"
@@ -168,9 +170,10 @@ async def test_no_configured_checks_fail_closed() -> None:
     [
         "git push origin agent/task --receive-pack=evil",
         "git push origin agent/task:main",
-        "sh -c \"git push -u origin agent/task\"",
         "gh pr create --draft --head agent/task --repo another/repository",
         "gh pr create --draft --head agent/task --head main",
+        "gh pr create --draft --head agent/task -H main",
+        "gh pr create --draft --head agent/task -Rother/repo",
         "gh pr create --head agent/task --title test",
     ],
 )
@@ -214,8 +217,31 @@ def test_guardrail_is_only_added_to_unattended_profile() -> None:
 
     assert manual._bundle.harness is not None
     assert unattended._bundle.harness is not None
-    assert manual._bundle.harness.guardrails == ()
-    assert len(unattended._bundle.harness.guardrails) == 1
-    guard = unattended._bundle.harness.guardrails[0]
+    assert [type(guard) for guard in manual._bundle.harness.guardrails] == [ScopeGuard]
+    scope, guard = unattended._bundle.harness.guardrails
+    assert isinstance(scope, ScopeGuard)
+    assert scope.deny_unlisted
     assert isinstance(guard, VerificationGuard)
     assert guard.required_commands == TEST_CHECKS
+
+
+@pytest.mark.asyncio
+async def test_engine_keeps_checks_through_inspection_and_pr_body() -> None:
+    assert await outcomes(
+        bash("true"),
+        bash("git fetch origin"),
+        write("/tmp/pr.md"),
+        bash('grep -r "git push" .'),
+        bash("git push -u origin agent/fix-domain"),
+        bash("gh pr create --draft --head agent/fix-domain --title t --body-file /tmp/pr.md"),
+        autonomy="unattended",
+    ) == ["run"] * 6
+
+
+@pytest.mark.asyncio
+async def test_engine_blocks_push_after_a_later_edit_or_failed_check() -> None:
+    push = bash("git push -u origin agent/task")
+    edited = await outcomes(bash("true"), write("a.py"), push, autonomy="unattended")
+    failed = await outcomes(bash("false"), push, autonomy="unattended", checks=("false",))
+    assert edited == ["run", "run", "guard"]
+    assert failed == ["run", "guard"]

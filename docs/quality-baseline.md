@@ -11,6 +11,7 @@ Run this baseline after the self-hosted worker and approval interface pass their
 - [ ] Vibe Code Web or the chosen CLI displays and answers approval requests.
 - [ ] A safe task that adds a focused test produces an approved branch and draft PR.
 - [ ] Denying approval stops the run without a push or PR.
+- [ ] With one configured repository, `git status` works in `/workspace` as the first command of a session.
 - [ ] With no verification commands configured, unattended push and PR creation are blocked.
 - [ ] `uv run pytest -m integration` passes on a worker with Docker available.
 
