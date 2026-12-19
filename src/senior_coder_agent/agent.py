@@ -1,196 +1,194 @@
+import os
+from collections.abc import Iterable
 from importlib import resources
 from pathlib import Path
 
 from mistralai import agents
 
+from senior_coder_agent.commands import (
+    AGENT_BRANCH_PREFIXES,
+    DENIED_COMMAND_PREFIXES,
+    EXACT_COMMANDS,
+    SAFE_COMMAND_PREFIXES,
+    UNATTENDED_WRITE_PREFIXES,
+    clone_prefixes,
+    exact_patterns,
+    prefix_patterns,
+)
+from senior_coder_agent.config import (
+    Autonomy,
+    configured_repositories,
+    configured_verification_commands,
+    normalize_repositories,
+    normalize_verification_commands,
+)
+from senior_coder_agent.scope import ScopeGuard
+from senior_coder_agent.verification import VerificationGuard
+from senior_coder_agent.workspace import CloneRepository
+
 AGENT_NAME = "senior-coder-agent"
-REPOSITORY = "maymeow/senior-coder-agent"
 MODEL = "mistral-large-4"
+AUTONOMY_ENV_VAR = "SENIOR_CODER_AUTONOMY"
 SKILLS_DIR = Path(__file__).with_name("skills")
 SKILL_NAMES = ("code-review", "test-strategy", "systematic-debugging")
-
-READ_DENYLIST = (
-    "*.env*",
-    "*.pem*",
-    "*id_rsa*",
-    "*id_ed25519*",
-    "*credentials.json*",
-    "*secrets.yaml*",
-    "*secrets.yml*",
-    "*service-account*.json*",
-)
-
-WRITE_DENYLIST = (
-    *READ_DENYLIST,
-    "*pyproject.toml*",
-    "*uv.lock*",
-    "*package.json*",
-    "*pnpm-lock.yaml*",
-    "*requirements*.txt*",
-    "*go.mod*",
-    "*go.sum*",
-    "*Cargo.toml*",
-    "*Cargo.lock*",
-    "*.github/workflows/*",
-    "*Dockerfile*",
-    "*docker-compose*",
-    "*terraform/*",
-    "*k8s/*",
-    "*migrations/*",
-    "*alembic/versions/*",
-    "*/auth/*",
-    "*auth.py*",
-    "*oauth*",
-    "*authentication*",
-    "*authorization*",
-    "*generated/*",
-    "*.generated.*",
-    "*.gen.*",
-)
-
-SHELL_DENYLIST = (
-    *WRITE_DENYLIST,
-    "*&&*",
-    "*||*",
-    "*;*",
-    "*|*",
-    "*`*",
-    "*$(*",
-    "*>*",
-    "*<*",
-    "*\\n*",
-    "*\\r*",
-    "*rm *",
-    "*/rm *",
-    "*rmdir*",
-    "*sudo *",
-    "*git clean*",
-    "*git reset*",
-    "*git branch -d*",
-    "*git branch -D*",
-    "*git tag -d*",
-    "*git add -A*",
-    "*git add .*",
-    "*push*main*",
-    "*push*master*",
-    "*push*--force*",
-    "*push* -f*",
-    "*push*--mirror*",
-    "*push*--all*",
-    "*push*--delete*",
-    "*push* -d*",
-    "*gh pr merge*",
-    "*gh pr close*",
-    "*gh issue close*",
-    "*gh issue delete*",
-    "*gh repo create*",
-    "*gh repo delete*",
-    "*gh release delete*",
-    "*uv add*",
-    "*pip install*",
-    "*npm install*",
-    "*pnpm add*",
-    "*go get*",
-    "*cargo add*",
-)
-
-SHELL_SENSITIVE = (
-    "*git push*",
-    "*gh pr create*",
-    "*gh api*",
-    "*curl*",
-    "*wget*",
-    "*git pull*",
-)
-
-SAFE_COMMAND_PREFIXES = (
-    "pwd",
-    "ls",
-    "find",
-    "rg",
-    "grep",
-    "git status",
-    "git diff",
-    "git log",
-    "git show",
-    "git branch --show-current",
-    "git rev-parse",
-    "git remote -v",
-    "git fetch",
-    "git checkout -b",
-    "git switch -c",
-    "git add",
-    "git commit",
-    f"git clone https://github.com/{REPOSITORY}",
-    f"gh repo clone {REPOSITORY}",
-    "gh pr view",
-    "gh pr list",
-    "gh pr checks",
-    "gh run view",
-    "gh run list",
-    "uv run pytest",
-    "uv run python -m pytest",
-    "python -m pytest",
-    "python -m unittest",
-    "pytest",
-    "uv run ruff",
-    "ruff",
-    "uv run mypy",
-    "mypy",
-    "npm test",
-    "pnpm test",
-    "pnpm lint",
-    "pnpm typecheck",
-    "go test",
-    "cargo test",
-    "vendor/bin/phpunit",
-    "phpunit",
-)
+MAX_ITERATIONS = 200
+COMMAND_TIMEOUT_SECONDS = 300
 
 
-def command_patterns(prefix: str) -> tuple[str, str]:
-    return f'*"command":*"{prefix}"*', f'*"command":*"{prefix} *'
+def allowed_command_prefixes(
+    autonomy: Autonomy,
+    repositories: tuple[str, ...],
+    verification_commands: tuple[str, ...],
+) -> tuple[str, ...]:
+    return (
+        *SAFE_COMMAND_PREFIXES,
+        *AGENT_BRANCH_PREFIXES,
+        *clone_prefixes(repositories),
+        *verification_commands,
+        *(UNATTENDED_WRITE_PREFIXES if autonomy == "unattended" else ()),
+    )
 
 
-def create_permission_policy() -> agents.PermissionPolicy:
-    allowlist = tuple(
-        pattern
-        for prefix in SAFE_COMMAND_PREFIXES
-        for pattern in command_patterns(prefix)
+def create_permission_policy(
+    autonomy: Autonomy = "manual",
+    repositories: Iterable[str] | None = None,
+    verification_commands: Iterable[str] | None = None,
+) -> agents.PermissionPolicy:
+    repos = (
+        configured_repositories()
+        if repositories is None
+        else normalize_repositories(repositories)
+    )
+    checks = (
+        configured_verification_commands()
+        if verification_commands is None
+        else normalize_verification_commands(verification_commands)
+    )
+    allowlist = (
+        *(pattern for command in EXACT_COMMANDS for pattern in exact_patterns(command)),
+        *(
+            pattern
+            for prefix in allowed_command_prefixes(autonomy, repos, checks)
+            for pattern in prefix_patterns(prefix)
+        ),
+    )
+    denylist = tuple(
+        pattern for prefix in DENIED_COMMAND_PREFIXES for pattern in prefix_patterns(prefix)
     )
     return agents.PermissionPolicy(
         default="deny",
         rules=(
             agents.PermissionRule(
-                tools=("skill.read",),
+                tools=(
+                    "skill.read",
+                    "file_system.read_file",
+                    "file_system.write_file",
+                    "file_system.edit",
+                ),
                 decision="allow",
-            ),
-            agents.PermissionRule(
-                tools=("file_system.read_file",),
-                decision="allow",
-                denylist=READ_DENYLIST,
-            ),
-            agents.PermissionRule(
-                tools=("file_system.write_file", "file_system.edit"),
-                decision="allow",
-                denylist=WRITE_DENYLIST,
             ),
             agents.PermissionRule(
                 tools=("file_system.bash",),
                 decision="ask",
                 allowlist=allowlist,
-                denylist=SHELL_DENYLIST,
-                sensitive=SHELL_SENSITIVE,
+                denylist=denylist,
             ),
         ),
     )
 
 
-def load_instructions() -> str:
+MANUAL_AUTONOMY_INSTRUCTIONS = """
+## Active autonomy profile: manual
+
+- Stop for user approval before every external write, including `git push` and `gh pr create`.
+- A permission prompt or denial is not a reason to retry, rephrase, or route around the call.
+"""
+
+UNATTENDED_AUTONOMY_INSTRUCTIONS = """
+## Active autonomy profile: unattended
+
+- You may push and open a draft PR without interactive approval only when the
+  exact command is allowlisted for this profile.
+- Before every external write, run every command listed under required
+  verification commands successfully after the latest file change or commit.
+  The guardrail blocks push and PR creation until all configured checks succeed.
+  If no checks are configured, external writes remain blocked.
+- Use `git push -u origin agent/<branch>` for the push and
+  `gh pr create --draft --head agent/<branch>` for the PR. Reuse an existing
+  branch or PR on a retry.
+- Nobody can answer approvals. A command outside the allowlist is refused
+  immediately: continue with the file tools or a listed command, and report
+  the blocked step if the task needs it.
+"""
+
+
+def _configuration_instructions(
+    repositories: tuple[str, ...],
+    verification_commands: tuple[str, ...],
+) -> str:
+    repository_lines = "\n".join(
+        f"- `{repository}`" for repository in repositories
+    ) or "- None; GitHub repository access is disabled."
+    verification_lines = "\n".join(
+        f"- `{command}`" for command in verification_commands
+    ) or "- None configured; unattended external writes are blocked."
+    if len(repositories) == 1:
+        workspace = "The repository is cloned into `/workspace` before your first command."
+    elif repositories:
+        workspace = (
+            "Before any other work, clone the one repository of this task into the empty "
+            "`/workspace` with `git clone https://github.com/<owner>/<repo> .`."
+        )
+    else:
+        workspace = "Work on the files already in `/workspace`."
     return (
+        "## Active project configuration\n\n"
+        "### Workspace\n"
+        f"{workspace}\n\n"
+        "### Allowed repositories\n"
+        f"{repository_lines}\n\n"
+        "### Required verification commands\n"
+        f"{verification_lines}\n"
+    )
+
+
+def load_instructions(
+    autonomy: Autonomy = "manual",
+    repositories: Iterable[str] | None = None,
+    verification_commands: Iterable[str] | None = None,
+) -> str:
+    repos = (
+        configured_repositories()
+        if repositories is None
+        else normalize_repositories(repositories)
+    )
+    checks = (
+        configured_verification_commands()
+        if verification_commands is None
+        else normalize_verification_commands(verification_commands)
+    )
+    base = (
         resources.files("senior_coder_agent")
         .joinpath("instructions.md")
         .read_text(encoding="utf-8")
+    )
+    supplement = (
+        MANUAL_AUTONOMY_INSTRUCTIONS
+        if autonomy == "manual"
+        else UNATTENDED_AUTONOMY_INSTRUCTIONS
+    )
+    configuration = _configuration_instructions(repos, checks)
+    return f"{base.rstrip()}\n\n{supplement.strip()}\n\n{configuration}"
+
+
+def configured_autonomy() -> Autonomy:
+    value = os.getenv(AUTONOMY_ENV_VAR, "manual")
+    if value == "manual":
+        return "manual"
+    if value == "unattended":
+        return "unattended"
+    raise ValueError(
+        f"{AUTONOMY_ENV_VAR} must be 'manual' or 'unattended', got {value!r}"
     )
 
 
@@ -208,15 +206,28 @@ def git_identity() -> agents.pattern.sandbox_hook.GitIdentity:
     )
 
 
-def create_sandbox() -> agents.MistralSandbox:
+def sandbox_hooks(repositories: tuple[str, ...]) -> tuple[agents.SandboxHook, ...]:
+    if len(repositories) == 1:
+        return git_identity(), CloneRepository(repository=repositories[0])
+    return (git_identity(),)
+
+
+def create_sandbox(
+    repositories: Iterable[str] | None = None,
+) -> agents.MistralSandbox:
+    repos = (
+        configured_repositories()
+        if repositories is None
+        else normalize_repositories(repositories)
+    )
     return agents.MistralSandbox(
         access="full",
         network=agents.Network.all(),
-        header_bindings=(agents.GitHubBinding(repos=(REPOSITORY,)),),
-        hooks=(git_identity(),),
+        header_bindings=(agents.GitHubBinding(repos=repos),) if repos else (),
+        hooks=sandbox_hooks(repos),
         supports_background_processes=False,
         idle_timeout_seconds=300,
-        default_exec_timeout_seconds=300,
+        default_exec_timeout_seconds=COMMAND_TIMEOUT_SECONDS,
     )
 
 
@@ -227,20 +238,49 @@ def create_local_sandbox() -> agents.LocalDockerSandbox:
         network=agents.Network.none(),
         hooks=(git_identity(),),
         supports_background_processes=False,
-        default_exec_timeout_seconds=300,
+        default_exec_timeout_seconds=COMMAND_TIMEOUT_SECONDS,
     )
 
 
-def build_agent(environment: agents.Sandbox | None = None) -> agents.Agent:
+def build_agent(
+    environment: agents.Sandbox | None = None,
+    autonomy: Autonomy = "manual",
+    repositories: Iterable[str] | None = None,
+    verification_commands: Iterable[str] | None = None,
+) -> agents.Agent:
+    repos = (
+        configured_repositories()
+        if repositories is None
+        else normalize_repositories(repositories)
+    )
+    checks = (
+        configured_verification_commands()
+        if verification_commands is None
+        else normalize_verification_commands(verification_commands)
+    )
+    scope_guard = ScopeGuard(
+        trusted_commands=checks,
+        deny_unlisted=autonomy == "unattended",
+        exact_commands=EXACT_COMMANDS,
+        command_prefixes=allowed_command_prefixes(autonomy, repos, checks),
+    )
     return agents.Agent(
         model=MODEL,
         name=AGENT_NAME,
-        description="Approval-gated senior coding agent for maymeow/senior-coder-agent.",
-        instructions=load_instructions(),
+        description=f"Universal coding agent for operator-approved repositories ({autonomy}).",
+        instructions=load_instructions(autonomy, repos, checks),
         reasoning_effort="high",
         temperature=0.1,
-        max_iterations=60,
-        environment=environment if environment is not None else create_sandbox(),
+        max_iterations=MAX_ITERATIONS,
+        bash_timeout=agents.BashTimeout(
+            default_seconds=COMMAND_TIMEOUT_SECONDS,
+            max_seconds=COMMAND_TIMEOUT_SECONDS,
+        ),
+        environment=(
+            environment
+            if environment is not None
+            else create_sandbox(repositories=repos)
+        ),
         builtins=agents.Builtins(
             skills=True,
             subagents=False,
@@ -248,11 +288,19 @@ def build_agent(environment: agents.Sandbox | None = None) -> agents.Agent:
             background_processes=False,
         ),
         permission_mode="auto",
-        permission_policy=create_permission_policy(),
+        permission_policy=create_permission_policy(autonomy, repos, checks),
         connectors=(),
         skills=load_skills(),
+        guardrails=(
+            scope_guard,
+            *(
+                (VerificationGuard(required_commands=checks),)
+                if autonomy == "unattended"
+                else ()
+            ),
+        ),
         subagents=(),
     )
 
 
-agent = build_agent()
+agent = build_agent(autonomy=configured_autonomy())
