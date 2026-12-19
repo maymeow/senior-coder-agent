@@ -8,6 +8,9 @@ from senior_coder_agent.agent import (
     load_instructions,
 )
 
+TEST_REPOSITORY = "acme/php-app"
+TEST_CHECKS = ("vendor/bin/phpunit", "vendor/bin/phpstan analyse")
+
 
 def test_default_autonomy_is_manual(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv(AUTONOMY_ENV_VAR, raising=False)
@@ -34,18 +37,28 @@ def test_manual_instructions_require_approval() -> None:
     assert "Stop for user approval before every external write" in instructions
 
 
-def test_unattended_instructions_require_successful_checks() -> None:
-    instructions = load_instructions("unattended")
+def test_unattended_instructions_use_configured_project_checks() -> None:
+    instructions = load_instructions(
+        "unattended",
+        repositories=(TEST_REPOSITORY,),
+        verification_commands=TEST_CHECKS,
+    )
     normalized = " ".join(instructions.split())
-    assert "The guardrail blocks push and PR creation until all three succeed" in normalized
+
+    assert "all configured checks succeed" in normalized
+    assert TEST_REPOSITORY in instructions
+    assert all(command in instructions for command in TEST_CHECKS)
     assert "git push -u origin agent/<branch>" in instructions
     assert "gh pr create --draft --head agent/<branch>" in instructions
+    assert "uv run" not in instructions
 
 
 def test_unattended_agent_uses_selected_profile() -> None:
     unattended = build_agent(
         environment=create_local_sandbox(),
         autonomy="unattended",
+        repositories=(TEST_REPOSITORY,),
+        verification_commands=TEST_CHECKS,
     )
     assert unattended.instructions is not None
     assert "Active autonomy profile: unattended" in unattended.instructions

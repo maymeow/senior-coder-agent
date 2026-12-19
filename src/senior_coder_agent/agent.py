@@ -1,19 +1,23 @@
 import os
+from collections.abc import Iterable
 from importlib import resources
 from pathlib import Path
-from typing import Literal
 
 from mistralai import agents
 
+from senior_coder_agent.config import (
+    Autonomy,
+    configured_repositories,
+    configured_verification_commands,
+    normalize_repositories,
+    normalize_verification_commands,
+)
 from senior_coder_agent.verification import (
     UNATTENDED_COMMAND_PREFIXES,
     VerificationGuard,
 )
 
-type Autonomy = Literal["manual", "unattended"]
-
 AGENT_NAME = "senior-coder-agent"
-REPOSITORY = "maymeow/senior-coder-agent"
 MODEL = "mistral-large-4"
 AUTONOMY_ENV_VAR = "SENIOR_CODER_AUTONOMY"
 SKILLS_DIR = Path(__file__).with_name("skills")
@@ -145,30 +149,11 @@ SAFE_COMMAND_PREFIXES = (
     "git switch -c",
     "git add",
     "git commit",
-    f"git clone https://github.com/{REPOSITORY}",
-    f"gh repo clone {REPOSITORY}",
     "gh pr view",
     "gh pr list",
     "gh pr checks",
     "gh run view",
     "gh run list",
-    "uv run pytest",
-    "uv run python -m pytest",
-    "python -m pytest",
-    "python -m unittest",
-    "pytest",
-    "uv run ruff",
-    "ruff",
-    "uv run mypy",
-    "mypy",
-    "npm test",
-    "pnpm test",
-    "pnpm lint",
-    "pnpm typecheck",
-    "go test",
-    "cargo test",
-    "vendor/bin/phpunit",
-    "phpunit",
 )
 
 
@@ -182,10 +167,30 @@ def command_prefix_patterns(prefix: str) -> tuple[str, str]:
 
 def create_permission_policy(
     autonomy: Autonomy = "manual",
+    repositories: Iterable[str] | None = None,
+    verification_commands: Iterable[str] | None = None,
 ) -> agents.PermissionPolicy:
+    repos = (
+        configured_repositories()
+        if repositories is None
+        else normalize_repositories(repositories)
+    )
+    checks = (
+        configured_verification_commands()
+        if verification_commands is None
+        else normalize_verification_commands(verification_commands)
+    )
+    clone_prefixes = tuple(
+        prefix
+        for repository in repos
+        for prefix in (
+            f"git clone https://github.com/{repository}",
+            f"gh repo clone {repository}",
+        )
+    )
     allowlist: tuple[str, ...] = tuple(
         pattern
-        for prefix in SAFE_COMMAND_PREFIXES
+        for prefix in (*SAFE_COMMAND_PREFIXES, *clone_prefixes, *checks)
         for pattern in command_patterns(prefix)
     )
     denylist: tuple[str, ...] = SHELL_DENYLIST
@@ -238,10 +243,10 @@ UNATTENDED_AUTONOMY_INSTRUCTIONS = """
 
 - You may push and open a draft PR without interactive approval only when the
   exact command is allowlisted for this profile.
-- Before every external write, run `uv run pytest`, `uv run ruff check .`, and
-  `uv run mypy` successfully after the latest file change or commit. The
-  guardrail blocks push and PR creation until all three succeed. If any check
-  fails or cannot run, stop and report it.
+- Before every external write, run every command listed under required
+  verification commands successfully after the latest file change or commit.
+  The guardrail blocks push and PR creation until all configured checks succeed.
+  If no checks are configured, external writes remain blocked.
 - Use `git push -u origin agent/<branch>` for the push and
   `gh pr create --draft --head agent/<branch>` for the PR. Reuse an existing
   branch or PR on a retry.
@@ -250,7 +255,40 @@ UNATTENDED_AUTONOMY_INSTRUCTIONS = """
 """
 
 
-def load_instructions(autonomy: Autonomy = "manual") -> str:
+def _configuration_instructions(
+    repositories: tuple[str, ...],
+    verification_commands: tuple[str, ...],
+) -> str:
+    repository_lines = "\n".join(
+        f"- `{repository}`" for repository in repositories
+    ) or "- None; GitHub repository access is disabled."
+    verification_lines = "\n".join(
+        f"- `{command}`" for command in verification_commands
+    ) or "- None configured; unattended external writes are blocked."
+    return (
+        "## Active project configuration\n\n"
+        "### Allowed repositories\n"
+        f"{repository_lines}\n\n"
+        "### Required verification commands\n"
+        f"{verification_lines}\n"
+    )
+
+
+def load_instructions(
+    autonomy: Autonomy = "manual",
+    repositories: Iterable[str] | None = None,
+    verification_commands: Iterable[str] | None = None,
+) -> str:
+    repos = (
+        configured_repositories()
+        if repositories is None
+        else normalize_repositories(repositories)
+    )
+    checks = (
+        configured_verification_commands()
+        if verification_commands is None
+        else normalize_verification_commands(verification_commands)
+    )
     base = (
         resources.files("senior_coder_agent")
         .joinpath("instructions.md")
@@ -261,7 +299,8 @@ def load_instructions(autonomy: Autonomy = "manual") -> str:
         if autonomy == "manual"
         else UNATTENDED_AUTONOMY_INSTRUCTIONS
     )
-    return f"{base.rstrip()}\n\n{supplement.strip()}\n"
+    configuration = _configuration_instructions(repos, checks)
+    return f"{base.rstrip()}\n\n{supplement.strip()}\n\n{configuration}"
 
 
 def configured_autonomy() -> Autonomy:
@@ -289,11 +328,18 @@ def git_identity() -> agents.pattern.sandbox_hook.GitIdentity:
     )
 
 
-def create_sandbox() -> agents.MistralSandbox:
+def create_sandbox(
+    repositories: Iterable[str] | None = None,
+) -> agents.MistralSandbox:
+    repos = (
+        configured_repositories()
+        if repositories is None
+        else normalize_repositories(repositories)
+    )
     return agents.MistralSandbox(
         access="full",
         network=agents.Network.all(),
-        header_bindings=(agents.GitHubBinding(repos=(REPOSITORY,)),),
+        header_bindings=(agents.GitHubBinding(repos=repos),) if repos else (),
         hooks=(git_identity(),),
         supports_background_processes=False,
         idle_timeout_seconds=300,
@@ -315,16 +361,32 @@ def create_local_sandbox() -> agents.LocalDockerSandbox:
 def build_agent(
     environment: agents.Sandbox | None = None,
     autonomy: Autonomy = "manual",
+    repositories: Iterable[str] | None = None,
+    verification_commands: Iterable[str] | None = None,
 ) -> agents.Agent:
+    repos = (
+        configured_repositories()
+        if repositories is None
+        else normalize_repositories(repositories)
+    )
+    checks = (
+        configured_verification_commands()
+        if verification_commands is None
+        else normalize_verification_commands(verification_commands)
+    )
     return agents.Agent(
         model=MODEL,
         name=AGENT_NAME,
-        description=f"Repository-scoped senior coding agent for {REPOSITORY} ({autonomy}).",
-        instructions=load_instructions(autonomy),
+        description=f"Universal coding agent for operator-approved repositories ({autonomy}).",
+        instructions=load_instructions(autonomy, repos, checks),
         reasoning_effort="high",
         temperature=0.1,
         max_iterations=60,
-        environment=environment if environment is not None else create_sandbox(),
+        environment=(
+            environment
+            if environment is not None
+            else create_sandbox(repositories=repos)
+        ),
         builtins=agents.Builtins(
             skills=True,
             subagents=False,
@@ -332,10 +394,14 @@ def build_agent(
             background_processes=False,
         ),
         permission_mode="auto",
-        permission_policy=create_permission_policy(autonomy),
+        permission_policy=create_permission_policy(autonomy, repos, checks),
         connectors=(),
         skills=load_skills(),
-        guardrails=(VerificationGuard(),) if autonomy == "unattended" else (),
+        guardrails=(
+            (VerificationGuard(required_commands=checks),)
+            if autonomy == "unattended"
+            else ()
+        ),
         subagents=(),
     )
 

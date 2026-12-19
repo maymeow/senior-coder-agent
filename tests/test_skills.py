@@ -46,3 +46,13 @@ def test_skill_files_are_package_resources() -> None:
         assert skill_file.is_file()
         text = skill_file.read_text(encoding="utf-8")
         assert text.startswith(f"---\nname: {name}\ndescription: ")
+
+
+def test_test_strategy_does_not_assume_a_toolchain(
+    bundles: tuple[agents.LocalSkillBundle, ...],
+) -> None:
+    bundle = bundles[SKILL_NAMES.index("test-strategy")]
+    text = skill_text(bundle)
+
+    assert "Do not assume a language or toolchain" in text
+    assert "uv run" not in text

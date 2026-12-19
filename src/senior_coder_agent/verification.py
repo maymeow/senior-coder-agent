@@ -2,6 +2,8 @@ import shlex
 
 from mistralai import agents
 
+from senior_coder_agent.config import VERIFICATION_COMMANDS_ENV_VAR
+
 UNATTENDED_COMMAND_PREFIXES = (
     "git push -u origin agent/",
     "git push --set-upstream origin agent/",
@@ -12,8 +14,6 @@ UNATTENDED_COMMAND_PREFIXES = (
 VERIFICATION_READ_ONLY_PREFIXES = (
     "pwd",
     "ls",
-    "find",
-    "rg",
     "grep",
     "git status",
     "git diff",
@@ -92,18 +92,41 @@ def bash_succeeded(result: agents.hook.PostToolCall) -> bool:
 
 
 class VerificationGuard(agents.Hook):
-    pytest_passed: bool = False
-    ruff_passed: bool = False
-    mypy_passed: bool = False
+    required_commands: tuple[str, ...] = ()
+    passed_commands: tuple[str, ...] = ()
 
     @property
     def checks_passed(self) -> bool:
-        return self.pytest_passed and self.ruff_passed and self.mypy_passed
+        return bool(self.required_commands) and all(
+            command in self.passed_commands for command in self.required_commands
+        )
 
     def reset(self) -> None:
-        self.pytest_passed = False
-        self.ruff_passed = False
-        self.mypy_passed = False
+        self.passed_commands = ()
+
+    def _record_check(self, command: str, succeeded: bool) -> bool:
+        if command not in self.required_commands:
+            return False
+        if succeeded:
+            if command not in self.passed_commands:
+                self.passed_commands = (*self.passed_commands, command)
+        else:
+            self.passed_commands = tuple(
+                passed for passed in self.passed_commands if passed != command
+            )
+        return True
+
+    def blocked_message(self) -> str:
+        if not self.required_commands:
+            return (
+                "Unattended external write blocked. Configure "
+                f"{VERIFICATION_COMMANDS_ENV_VAR} with exact project verification commands."
+            )
+        commands = ", ".join(f"`{command}`" for command in self.required_commands)
+        return (
+            "Unattended external write blocked. After the latest change or commit, "
+            f"run every configured check successfully: {commands}."
+        )
 
     async def pre_tool_call(
         self,
@@ -123,10 +146,7 @@ class VerificationGuard(agents.Hook):
                 "and draft PR command forms; no overrides or additional push flags."
             )
         if not self.checks_passed:
-            return agents.skip(
-                "Unattended external write blocked. After the latest change or commit, "
-                "run `uv run pytest`, `uv run ruff check .`, and `uv run mypy` successfully."
-            )
+            return agents.skip(self.blocked_message())
         return None
 
     async def post_tool_call(
@@ -143,15 +163,7 @@ class VerificationGuard(agents.Hook):
         if not isinstance(command, str):
             self.reset()
             return
-        succeeded = bash_succeeded(result)
-        if command == "uv run pytest":
-            self.pytest_passed = succeeded
-            return
-        if command == "uv run ruff check .":
-            self.ruff_passed = succeeded
-            return
-        if command == "uv run mypy":
-            self.mypy_passed = succeeded
+        if self._record_check(command, bash_succeeded(result)):
             return
         if not is_unattended_external_write(command) and not is_read_only_command(command):
             self.reset()

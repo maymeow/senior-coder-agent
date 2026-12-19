@@ -8,6 +8,8 @@ from mistralai import agents
 from senior_coder_agent.agent import create_permission_policy
 
 Decision = Literal["allow", "ask", "deny"]
+TEST_REPOSITORY = "acme/polyglot-app"
+TEST_CHECKS = ("uv run pytest", "vendor/bin/phpstan analyse")
 
 
 def evaluate(
@@ -39,7 +41,10 @@ def evaluate(
 
 @pytest.fixture
 def policy() -> agents.PermissionPolicy:
-    return create_permission_policy()
+    return create_permission_policy(
+        repositories=(TEST_REPOSITORY,),
+        verification_commands=TEST_CHECKS,
+    )
 
 
 @pytest.mark.parametrize("compact", [False, True])
@@ -59,6 +64,7 @@ def policy() -> agents.PermissionPolicy:
         ("file_system.bash", {"command": "pwd"}, "allow"),
         ("file_system.bash", {"command": "git status --short"}, "allow"),
         ("file_system.bash", {"command": "uv run pytest tests/test_example.py"}, "allow"),
+        ("file_system.bash", {"command": "vendor/bin/phpstan analyse"}, "allow"),
         ("file_system.bash", {"command": "git push origin agent/task"}, "ask"),
         ("file_system.bash", {"command": "gh pr create --draft --title test"}, "ask"),
         ("file_system.bash", {"command": "curl https://example.com"}, "ask"),
@@ -75,12 +81,12 @@ def policy() -> agents.PermissionPolicy:
         ("file_system.bash", {"command": "git add -A"}, "deny"),
         (
             "file_system.bash",
-            {"command": "git clone https://github.com/maymeow/senior-coder-agent"},
+            {"command": f"git clone https://github.com/{TEST_REPOSITORY}"},
             "allow",
         ),
         (
             "file_system.bash",
-            {"command": "git clone https://github.com/maymeow/senior-coder-agent.evil"},
+            {"command": f"git clone https://github.com/{TEST_REPOSITORY}.evil"},
             "ask",
         ),
         (
@@ -107,9 +113,41 @@ def test_default_is_deny(policy: agents.PermissionPolicy) -> None:
     assert evaluate(policy, "unknown.tool", {}) == "deny"
 
 
+def test_no_repository_is_hardcoded() -> None:
+    policy = create_permission_policy(repositories=(), verification_commands=())
+
+    assert evaluate(
+        policy,
+        "file_system.bash",
+        {"command": f"git clone https://github.com/{TEST_REPOSITORY}"},
+    ) == "ask"
+    assert evaluate(
+        policy,
+        "file_system.bash",
+        {"command": f"gh repo clone {TEST_REPOSITORY}"},
+    ) == "ask"
+
+
+def test_custom_verification_commands_are_allowlisted() -> None:
+    configured = create_permission_policy(
+        repositories=(),
+        verification_commands=("make verify",),
+    )
+    unconfigured = create_permission_policy(repositories=(), verification_commands=())
+
+    assert evaluate(configured, "file_system.bash", {"command": "make verify"}) == "allow"
+    assert evaluate(unconfigured, "file_system.bash", {"command": "make verify"}) == "ask"
+    assert evaluate(unconfigured, "file_system.bash", {"command": "uv run pytest"}) == "ask"
+    assert evaluate(unconfigured, "file_system.bash", {"command": "vendor/bin/phpunit"}) == "ask"
+
+
 @pytest.fixture
 def unattended_policy() -> agents.PermissionPolicy:
-    return create_permission_policy("unattended")
+    return create_permission_policy(
+        "unattended",
+        repositories=(TEST_REPOSITORY,),
+        verification_commands=("vendor/bin/phpunit", "vendor/bin/phpstan analyse"),
+    )
 
 
 @pytest.mark.parametrize("compact", [False, True])
@@ -119,6 +157,8 @@ def unattended_policy() -> agents.PermissionPolicy:
         ("git push -u origin agent/task", "allow"),
         ("git push --set-upstream origin agent/task", "allow"),
         ("git push origin agent/task", "allow"),
+        ("vendor/bin/phpunit", "allow"),
+        ("vendor/bin/phpstan analyse", "allow"),
         (
             "gh pr create --draft --head agent/task --base main --title test --body test",
             "allow",
@@ -139,8 +179,9 @@ def unattended_policy() -> agents.PermissionPolicy:
         ("git push --delete origin agent/task", "deny"),
         ("gh pr merge 1", "deny"),
         ("curl https://example.com", "ask"),
-        ("gh api repos/maymeow/senior-coder-agent", "ask"),
+        ("gh api repos/acme/polyglot-app", "ask"),
         ("python -c \"print('hello')\"", "ask"),
+        ("composer install", "ask"),
         ("sh -c \"git push -u origin agent/task\"", "ask"),
         ("echo \"gh pr create --draft --head agent/task\"", "ask"),
         (

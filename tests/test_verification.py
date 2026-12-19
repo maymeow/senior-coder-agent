@@ -4,9 +4,12 @@ import pytest
 from mistralai import agents
 
 from senior_coder_agent.agent import build_agent, create_local_sandbox
+from senior_coder_agent.config import VERIFICATION_COMMANDS_ENV_VAR
 from senior_coder_agent.verification import VerificationGuard
 
 CTX = cast(agents.HookCallbackContext, None)
+TEST_REPOSITORY = "acme/php-app"
+TEST_CHECKS = ("vendor/bin/phpunit", "vendor/bin/phpstan analyse")
 
 
 def pre_call(command: str) -> agents.hook.PreToolCall:
@@ -37,13 +40,13 @@ def post_result(
 
 
 async def run_required_checks(guard: VerificationGuard) -> None:
-    for command in ("uv run pytest", "uv run ruff check .", "uv run mypy"):
+    for command in guard.required_commands:
         await guard.post_tool_call(CTX, post_result(command))
 
 
 @pytest.mark.asyncio
-async def test_external_write_requires_all_checks() -> None:
-    guard = VerificationGuard()
+async def test_external_write_requires_all_configured_checks() -> None:
+    guard = VerificationGuard(required_commands=TEST_CHECKS)
     call = pre_call("git push -u origin agent/task")
     decision = await guard.pre_tool_call(CTX, call)
     assert decision is not None
@@ -63,10 +66,9 @@ async def test_external_write_requires_all_checks() -> None:
 
 @pytest.mark.asyncio
 async def test_failed_check_blocks_external_write() -> None:
-    guard = VerificationGuard()
-    await guard.post_tool_call(CTX, post_result("uv run pytest", returncode=1))
-    await guard.post_tool_call(CTX, post_result("uv run ruff check ."))
-    await guard.post_tool_call(CTX, post_result("uv run mypy"))
+    guard = VerificationGuard(required_commands=TEST_CHECKS)
+    await guard.post_tool_call(CTX, post_result(TEST_CHECKS[0], returncode=1))
+    await guard.post_tool_call(CTX, post_result(TEST_CHECKS[1]))
 
     decision = await guard.pre_tool_call(
         CTX,
@@ -78,7 +80,7 @@ async def test_failed_check_blocks_external_write() -> None:
 
 @pytest.mark.asyncio
 async def test_file_edit_invalidates_checks() -> None:
-    guard = VerificationGuard()
+    guard = VerificationGuard(required_commands=TEST_CHECKS)
     await run_required_checks(guard)
     await guard.post_tool_call(
         CTX,
@@ -95,7 +97,7 @@ async def test_file_edit_invalidates_checks() -> None:
 
 @pytest.mark.asyncio
 async def test_commit_invalidates_checks() -> None:
-    guard = VerificationGuard()
+    guard = VerificationGuard(required_commands=TEST_CHECKS)
     await run_required_checks(guard)
     await guard.post_tool_call(CTX, post_result("git commit -m change"))
 
@@ -109,7 +111,7 @@ async def test_commit_invalidates_checks() -> None:
 
 @pytest.mark.asyncio
 async def test_read_only_command_preserves_checks() -> None:
-    guard = VerificationGuard()
+    guard = VerificationGuard(required_commands=TEST_CHECKS)
     await run_required_checks(guard)
     await guard.post_tool_call(CTX, post_result("git status --short"))
 
@@ -121,9 +123,9 @@ async def test_read_only_command_preserves_checks() -> None:
 
 @pytest.mark.asyncio
 async def test_unrecognized_command_invalidates_checks() -> None:
-    guard = VerificationGuard()
+    guard = VerificationGuard(required_commands=TEST_CHECKS)
     await run_required_checks(guard)
-    await guard.post_tool_call(CTX, post_result("python -c \"print('change')\""))
+    await guard.post_tool_call(CTX, post_result("php -r \"echo 'change';\""))
 
     decision = await guard.pre_tool_call(
         CTX,
@@ -131,6 +133,33 @@ async def test_unrecognized_command_invalidates_checks() -> None:
     )
     assert decision is not None
     assert decision.kind == "skip"
+
+
+@pytest.mark.asyncio
+async def test_focused_variant_does_not_satisfy_exact_check() -> None:
+    guard = VerificationGuard(required_commands=TEST_CHECKS)
+    await guard.post_tool_call(CTX, post_result(TEST_CHECKS[0]))
+    await guard.post_tool_call(
+        CTX,
+        post_result(f"{TEST_CHECKS[0]} --filter FocusedTest"),
+    )
+
+    assert not guard.checks_passed
+    assert guard.passed_commands == ()
+
+
+@pytest.mark.asyncio
+async def test_no_configured_checks_fail_closed() -> None:
+    guard = VerificationGuard()
+
+    decision = await guard.pre_tool_call(
+        CTX,
+        pre_call("git push -u origin agent/task"),
+    )
+
+    assert decision is not None
+    assert decision.kind == "skip"
+    assert VERIFICATION_COMMANDS_ENV_VAR in (decision.message or "")
 
 
 @pytest.mark.asyncio
@@ -148,7 +177,7 @@ async def test_unrecognized_command_invalidates_checks() -> None:
 async def test_unscoped_external_write_is_blocked_even_after_checks(
     command: str,
 ) -> None:
-    guard = VerificationGuard()
+    guard = VerificationGuard(required_commands=TEST_CHECKS)
     await run_required_checks(guard)
 
     decision = await guard.pre_tool_call(CTX, pre_call(command))
@@ -157,14 +186,36 @@ async def test_unscoped_external_write_is_blocked_even_after_checks(
     assert decision.kind == "skip"
 
 
+def test_guardrail_state_roundtrip_preserves_project_configuration() -> None:
+    guard = VerificationGuard(
+        required_commands=TEST_CHECKS,
+        passed_commands=(TEST_CHECKS[0],),
+    )
+
+    restored = VerificationGuard.model_validate(guard.model_dump())
+
+    assert restored.required_commands == TEST_CHECKS
+    assert restored.passed_commands == (TEST_CHECKS[0],)
+    assert not restored.checks_passed
+
+
 def test_guardrail_is_only_added_to_unattended_profile() -> None:
-    manual = build_agent(environment=create_local_sandbox())
+    manual = build_agent(
+        environment=create_local_sandbox(),
+        repositories=(TEST_REPOSITORY,),
+        verification_commands=TEST_CHECKS,
+    )
     unattended = build_agent(
         environment=create_local_sandbox(),
         autonomy="unattended",
+        repositories=(TEST_REPOSITORY,),
+        verification_commands=TEST_CHECKS,
     )
 
     assert manual._bundle.harness is not None
     assert unattended._bundle.harness is not None
     assert manual._bundle.harness.guardrails == ()
     assert len(unattended._bundle.harness.guardrails) == 1
+    guard = unattended._bundle.harness.guardrails[0]
+    assert isinstance(guard, VerificationGuard)
+    assert guard.required_commands == TEST_CHECKS
