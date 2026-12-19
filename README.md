@@ -1,6 +1,6 @@
 # Senior Coder Agent
 
-A manual, approval-gated Mistral Agents SDK coding agent for `maymeow/senior-coder-agent`. It uses an isolated sandbox and repository-scoped GitHub access to prepare tested branches and draft pull requests.
+A repository-scoped Mistral Agents SDK coding agent for `maymeow/senior-coder-agent`. It uses an isolated sandbox and repository-scoped GitHub access to prepare tested branches and draft pull requests, with manual and unattended autonomy profiles.
 
 ## Requirements
 
@@ -31,11 +31,24 @@ mistral agents serve
 
 Keep the worker running and use the Vibe Code Web link it prints, or run `mistral agents chat senior-coder-agent` in another terminal. The first smoke test must verify that the chosen interface displays and answers approval requests before any external write is allowed.
 
+## Autonomy profiles
+
+The default `manual` profile requires approval before every external write. To select the unattended profile when starting the worker:
+
+```bash
+export SENIOR_CODER_AUTONOMY=unattended
+mistral agents serve
+```
+
+The unattended profile allowlists only pushes to `agent/*` branches and draft PR creation with an `agent/*` head branch. It still denies default-branch pushes, force-pushes, merges, deletions, repository changes, and out-of-scope operations. Unmatched commands still ask for approval and will not run without a person.
+
+An agent-side guardrail blocks unattended push and PR creation until `uv run pytest`, `uv run ruff check .`, and `uv run mypy` all succeed after the latest file change or commit. It also rejects extra push flags, non-`agent/*` refspecs, repository or head overrides, and wrapped shell commands. File edits and unrecognized commands reset that verification. Worker availability, scheduling, and shared credentials remain the operator's responsibility.
+
 ## Safety model
 
 - The sandbox GitHub binding is limited to `maymeow/senior-coder-agent`; the token is handled by Sandbox Proxy and is not visible to the agent.
 - `MistralSandbox` requires outbound network access for the GitHub binding. Repository code and tests therefore run with network access, but no repository credential is exposed.
-- The permission policy defaults to deny. Local read, edit, and selected test commands are allowlisted; external writes ask for approval; destructive and out-of-scope operations are denied.
+- The permission policy defaults to deny. Local read, edit, and selected test commands are allowlisted. Manual external writes ask for approval; unattended external writes are limited to the scoped branch push and draft PR rules above. Destructive and out-of-scope operations are denied.
 - Subagents, background processes, and programmatic tool calling are disabled. Local skills are enabled, with only `skill.read` allowlisted.
 - The agent never merges PRs, pushes to the default branch, force-pushes, deletes repositories, or creates repositories.
 

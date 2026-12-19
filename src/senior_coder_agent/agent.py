@@ -1,11 +1,21 @@
+import os
 from importlib import resources
 from pathlib import Path
+from typing import Literal
 
 from mistralai import agents
+
+from senior_coder_agent.verification import (
+    UNATTENDED_COMMAND_PREFIXES,
+    VerificationGuard,
+)
+
+type Autonomy = Literal["manual", "unattended"]
 
 AGENT_NAME = "senior-coder-agent"
 REPOSITORY = "maymeow/senior-coder-agent"
 MODEL = "mistral-large-4"
+AUTONOMY_ENV_VAR = "SENIOR_CODER_AUTONOMY"
 SKILLS_DIR = Path(__file__).with_name("skills")
 SKILL_NAMES = ("code-review", "test-strategy", "systematic-debugging")
 
@@ -103,6 +113,20 @@ SHELL_SENSITIVE = (
     "*git pull*",
 )
 
+UNATTENDED_SHELL_SENSITIVE = (
+    "*gh api*",
+    "*curl*",
+    "*wget*",
+    "*git pull*",
+)
+
+UNATTENDED_DENYLIST = (
+    *SHELL_DENYLIST,
+    "*gh pr create*--repo*",
+    "*gh pr create*--head main*",
+    "*gh pr create*--head master*",
+)
+
 SAFE_COMMAND_PREFIXES = (
     "pwd",
     "ls",
@@ -152,12 +176,28 @@ def command_patterns(prefix: str) -> tuple[str, str]:
     return f'*"command":*"{prefix}"*', f'*"command":*"{prefix} *'
 
 
-def create_permission_policy() -> agents.PermissionPolicy:
-    allowlist = tuple(
+def command_prefix_patterns(prefix: str) -> tuple[str, str]:
+    return f'{{"command": "{prefix}*', f'{{"command":"{prefix}*'
+
+
+def create_permission_policy(
+    autonomy: Autonomy = "manual",
+) -> agents.PermissionPolicy:
+    allowlist: tuple[str, ...] = tuple(
         pattern
         for prefix in SAFE_COMMAND_PREFIXES
         for pattern in command_patterns(prefix)
     )
+    denylist: tuple[str, ...] = SHELL_DENYLIST
+    sensitive: tuple[str, ...] = SHELL_SENSITIVE
+    if autonomy == "unattended":
+        allowlist += tuple(
+            pattern
+            for prefix in UNATTENDED_COMMAND_PREFIXES
+            for pattern in command_prefix_patterns(prefix)
+        )
+        denylist = UNATTENDED_DENYLIST
+        sensitive = UNATTENDED_SHELL_SENSITIVE
     return agents.PermissionPolicy(
         default="deny",
         rules=(
@@ -179,18 +219,59 @@ def create_permission_policy() -> agents.PermissionPolicy:
                 tools=("file_system.bash",),
                 decision="ask",
                 allowlist=allowlist,
-                denylist=SHELL_DENYLIST,
-                sensitive=SHELL_SENSITIVE,
+                denylist=denylist,
+                sensitive=sensitive,
             ),
         ),
     )
 
 
-def load_instructions() -> str:
-    return (
+MANUAL_AUTONOMY_INSTRUCTIONS = """
+## Active autonomy profile: manual
+
+- Stop for user approval before every external write, including `git push` and `gh pr create`.
+- A permission prompt or denial is not a reason to retry, rephrase, or route around the call.
+"""
+
+UNATTENDED_AUTONOMY_INSTRUCTIONS = """
+## Active autonomy profile: unattended
+
+- You may push and open a draft PR without interactive approval only when the
+  exact command is allowlisted for this profile.
+- Before every external write, run `uv run pytest`, `uv run ruff check .`, and
+  `uv run mypy` successfully after the latest file change or commit. The
+  guardrail blocks push and PR creation until all three succeed. If any check
+  fails or cannot run, stop and report it.
+- Use `git push -u origin agent/<branch>` for the push and
+  `gh pr create --draft --head agent/<branch>` for the PR. Reuse an existing
+  branch or PR on a retry.
+- If a command requires approval or is denied, stop and report it. Do not
+  retry, rephrase, or use another route.
+"""
+
+
+def load_instructions(autonomy: Autonomy = "manual") -> str:
+    base = (
         resources.files("senior_coder_agent")
         .joinpath("instructions.md")
         .read_text(encoding="utf-8")
+    )
+    supplement = (
+        MANUAL_AUTONOMY_INSTRUCTIONS
+        if autonomy == "manual"
+        else UNATTENDED_AUTONOMY_INSTRUCTIONS
+    )
+    return f"{base.rstrip()}\n\n{supplement.strip()}\n"
+
+
+def configured_autonomy() -> Autonomy:
+    value = os.getenv(AUTONOMY_ENV_VAR, "manual")
+    if value == "manual":
+        return "manual"
+    if value == "unattended":
+        return "unattended"
+    raise ValueError(
+        f"{AUTONOMY_ENV_VAR} must be 'manual' or 'unattended', got {value!r}"
     )
 
 
@@ -231,12 +312,15 @@ def create_local_sandbox() -> agents.LocalDockerSandbox:
     )
 
 
-def build_agent(environment: agents.Sandbox | None = None) -> agents.Agent:
+def build_agent(
+    environment: agents.Sandbox | None = None,
+    autonomy: Autonomy = "manual",
+) -> agents.Agent:
     return agents.Agent(
         model=MODEL,
         name=AGENT_NAME,
-        description="Approval-gated senior coding agent for maymeow/senior-coder-agent.",
-        instructions=load_instructions(),
+        description=f"Repository-scoped senior coding agent for {REPOSITORY} ({autonomy}).",
+        instructions=load_instructions(autonomy),
         reasoning_effort="high",
         temperature=0.1,
         max_iterations=60,
@@ -248,11 +332,12 @@ def build_agent(environment: agents.Sandbox | None = None) -> agents.Agent:
             background_processes=False,
         ),
         permission_mode="auto",
-        permission_policy=create_permission_policy(),
+        permission_policy=create_permission_policy(autonomy),
         connectors=(),
         skills=load_skills(),
+        guardrails=(VerificationGuard(),) if autonomy == "unattended" else (),
         subagents=(),
     )
 
 
-agent = build_agent()
+agent = build_agent(autonomy=configured_autonomy())
